@@ -1,0 +1,18 @@
+# Virtual environment
+.venv/
+
+# Dataset (download from Kaggle; leave it out of Git)
+data/
+
+# Local notes, not part of the submission
+explanations/
+
+# Python caches
+__pycache__/
+*.pyc
+
+# Jupyter checkpoints
+.ipynb_checkpoints/
+
+# OS metadata
+.DS_Store
