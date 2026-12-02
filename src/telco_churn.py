@@ -2,6 +2,9 @@ import json
 from hashlib import sha256
 from pathlib import Path
 
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
@@ -9,6 +12,8 @@ from sklearn.ensemble import RandomForestClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
+    ConfusionMatrixDisplay,
+    PrecisionRecallDisplay,
     accuracy_score,
     average_precision_score,
     confusion_matrix,
@@ -32,6 +37,7 @@ CATEGORICAL = [
     "Contract", "PaperlessBilling", "PaymentMethod",
 ]
 FEATURES = NUMERIC + CATEGORICAL
+EDA_GROUPS = ["Contract", "InternetService", "PaymentMethod"]
 SEED = 42
 TEST_SIZE = 0.20
 FOLDS = 5
@@ -91,6 +97,55 @@ def load_data(path):
         "feature_columns": FEATURES,
     }
     return data, audit
+
+
+# Draw the charts for churn, contracts, and model results.
+def save_plot(fig, path):
+    fig.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+
+def make_eda(train, out):
+    target_counts = train[TARGET].value_counts().reindex([0, 1], fill_value=0)
+    target_counts.index = ["No", "Yes"]
+    pd.DataFrame({
+        "count": target_counts,
+        "share": target_counts / len(train),
+    }).rename_axis("churn").to_csv(out / "eda_churn_distribution.csv")
+
+    missing_counts = train[FEATURES].isna().sum()
+    pd.DataFrame({
+        "missing_rows": missing_counts,
+        "share": missing_counts / len(train),
+    }).rename_axis("feature").to_csv(out / "eda_missing_values.csv")
+
+    train[NUMERIC].describe().to_csv(out / "eda_numeric_summary.csv")
+    train.groupby(TARGET)[NUMERIC].median().to_csv(out / "eda_numeric_medians_by_churn.csv")
+
+    fig, axes = plt.subplots(2, 2, figsize=(11, 7), layout="constrained")
+    target_counts.plot.bar(ax=axes[0, 0], color=["#226C75", "#CB632F"], rot=0)
+    axes[0, 0].set(title="Churn distribution", xlabel="Churn", ylabel="Customers")
+    for ax, column in zip(axes.flat[1:], NUMERIC):
+        bins = np.histogram_bin_edges(train[column].dropna(), bins=24)
+        for label, description, color in [(0, "No", "#226C75"), (1, "Yes", "#CB632F")]:
+            values = train.loc[train[TARGET] == label, column].dropna()
+            if not values.empty:
+                ax.hist(values, bins=bins, density=True, alpha=0.55, color=color, label=description)
+        ax.set(title=column, xlabel=column, ylabel="Density")
+    axes[0, 1].legend(title="Churn")
+    save_plot(fig, out / "eda_churn_and_numeric.png")
+
+    fig, axes = plt.subplots(1, len(EDA_GROUPS), figsize=(15, 4), layout="constrained")
+    summaries = []
+    for ax, column in zip(axes, EDA_GROUPS):
+        group = train[column].fillna("(Missing)")
+        rates = train.groupby(group)[TARGET].agg(customers="size", churned="sum", churn_rate="mean")
+        rates = rates.sort_values("churn_rate")
+        summaries.append(rates.rename_axis("category").reset_index().assign(feature=column))
+        rates["churn_rate"].plot.barh(ax=ax, color="#226C75")
+        ax.set(title=column, xlabel="Share who churned", ylabel="", xlim=(0, 1))
+    pd.concat(summaries, ignore_index=True).to_csv(out / "eda_category_churn_rates.csv", index=False)
+    save_plot(fig, out / "eda_category_churn_rates.png")
 
 
 # Encode categories, scale the numbers, and split train and test.
@@ -172,7 +227,12 @@ def fit_knn(X_train, y_train, jobs, out):
 # Compare KNN, logistic regression, and random forest.
 def compare_models(experiments, X_test, y_test, out):
     comparison = []
-    for model_name, setting, model, cv_mean, cv_std in experiments:
+    fig_pr, ax_pr = plt.subplots(figsize=(8, 6), layout="constrained")
+    ax_pr.axhline(y_test.mean(), color="gray", linestyle="--", label="Test churn prevalence")
+    fig_cm, axes_cm = plt.subplots(3, 2, figsize=(9, 10), layout="constrained")
+    for experiment, ax_cm in zip(experiments, axes_cm.flat):
+        model_name, setting, model, cv_mean, cv_std = experiment
+        label = f"{model_name} ({setting})"
         score = model.predict_proba(X_test)[:, 1]
         predicted = model.predict(X_test)
         tn, fp, fn, tp = confusion_matrix(y_test, predicted, labels=[0, 1]).ravel()
@@ -188,6 +248,19 @@ def compare_models(experiments, X_test, y_test, out):
             "tn": tn, "fp": fp, "fn": fn, "tp": tp,
             "model_parameters": json.dumps(model.named_steps["model"].get_params(), sort_keys=True),
         })
+        ConfusionMatrixDisplay.from_predictions(
+            y_test, predicted, labels=[0, 1], display_labels=["Stay", "Churn"],
+            ax=ax_cm, colorbar=False, cmap="Blues",
+        )
+        ax_cm.set_title(label)
+        PrecisionRecallDisplay.from_predictions(
+            y_test, score, name=label, ax=ax_pr,
+            linestyle="--" if setting == "Default" else "-",
+        )
+    ax_pr.set_title("Precision and recall on the holdout set")
+    ax_pr.legend(loc="lower left", fontsize=8)
+    save_plot(fig_pr, out / "test_precision_recall.png")
+    save_plot(fig_cm, out / "test_confusion_matrices.png")
     comparison = pd.DataFrame(comparison)
     comparison.to_csv(out / "model_comparison.csv", index=False)
     return comparison
@@ -198,6 +271,7 @@ if __name__ == "__main__":
     train, test = split_train_test(data)
     out = Path(__file__).resolve().parent.parent / "outputs"
     out.mkdir(parents=True, exist_ok=True)
+    make_eda(train, out)
     experiments = fit_knn(train[FEATURES], train[TARGET], jobs=1, out=out)
     comparison = compare_models(experiments, test[FEATURES], test[TARGET], out)
     print("rows:", audit["rows_after_deduplication"])

@@ -7,6 +7,9 @@ data/
 # Local notes, not part of the submission
 explanations/
 
+# Saved charts and grid files
+outputs/
+
 # Python caches
 __pycache__/
 *.pyc
