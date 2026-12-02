@@ -57,15 +57,17 @@ DEFAULT_DATA = next(
 )
 
 
+# ----- Section 1: Load the customer table -----
+# Load and validate the customer records. Check the Desktop path, then the filenames under data.
 def load_data(path):
-    # Load the customer table from the CSV.
     raw = pd.read_csv(path, dtype=str)
     required = [ID, TARGET, *FEATURES]
     missing_columns = sorted(set(required) - set(raw.columns))
     if missing_columns:
         raise ValueError(f"Required columns are missing: {missing_columns}")
 
-    # Clean blanks, duplicates, and the churn labels.
+    # ----- Section 2: Clean blanks, duplicates, and churn labels -----
+    # Standardize blanks, drop exact duplicates, check customer IDs, map Yes to 1, keep genuine blanks, and reject invalid numbers.
     data = raw[required].apply(lambda column: column.str.strip().replace("", np.nan))
     duplicate_count = int(data.duplicated().sum())
     data = data.drop_duplicates().reset_index(drop=True)
@@ -99,7 +101,131 @@ def load_data(path):
     return data, audit
 
 
-# Draw the charts for churn, contracts, and model results.
+# ----- Section 3: Encode, scale, and split -----
+# Scale numeric features for KNN and logistic regression. Encode categories. Keep the churn ratio similar in train and test. Fit preprocessing inside the pipeline.
+def build_preprocess(scale_numeric=True):
+    numeric_steps = [("imputer", SimpleImputer(strategy="median"))]
+    if scale_numeric:
+        numeric_steps.append(("scaler", StandardScaler()))
+
+    categorical_steps = [
+        ("imputer", SimpleImputer(strategy="constant", fill_value="(Missing)")),
+        ("encoder", OneHotEncoder(handle_unknown="ignore", sparse_output=False)),
+    ]
+    return ColumnTransformer([
+        ("numeric", Pipeline(numeric_steps), NUMERIC),
+        ("categorical", Pipeline(categorical_steps), CATEGORICAL),
+    ])
+
+
+def split_train_test(data):
+    train, test = train_test_split(
+        data, test_size=TEST_SIZE, random_state=SEED, stratify=data[TARGET],
+    )
+    return train, test
+
+
+def build_pipeline(estimator, scale_numeric):
+    return Pipeline([
+        ("preprocess", build_preprocess(scale_numeric)),
+        ("model", estimator),
+    ])
+
+
+# ----- Section 4: Train KNN -----
+# Test neighbour count, voting weights, and distance.
+def fit_knn(X_train, y_train, jobs, out):
+    models = {
+        "KNN": (
+            KNeighborsClassifier(), True,
+            {"model__n_neighbors": [5, 11, 21, 31], "model__weights": ["uniform", "distance"],
+             "model__p": [1, 2]},
+        ),
+        # ----- Section 5: Train logistic regression -----
+        # Tune regularization strength and class weighting.
+        "Logistic Regression": (
+            LogisticRegression(max_iter=2000, random_state=SEED), True,
+            {"model__C": [0.01, 0.1, 1.0, 10.0], "model__class_weight": [None, "balanced"]},
+        ),
+        # ----- Section 6: Train random forest -----
+        # Tree splits use the unscaled numeric features.
+        "Random Forest": (
+            RandomForestClassifier(random_state=SEED, n_jobs=1), False,
+            {"model__n_estimators": [100, 200], "model__max_depth": [None, 12],
+             "model__min_samples_leaf": [1, 5]},
+        ),
+    }
+    cv = StratifiedKFold(n_splits=FOLDS, shuffle=True, random_state=SEED)
+    experiments = []
+    for model_name, (estimator, scale, grid) in models.items():
+        print(f"Training {model_name} (default and tuned)", flush=True)
+        pipeline = build_pipeline(estimator, scale)
+        scores = cross_val_score(
+            pipeline, X_train, y_train, cv=cv, scoring="average_precision",
+            n_jobs=jobs, error_score="raise",
+        )
+        pipeline.fit(X_train, y_train)
+        experiments.append((model_name, "Default", pipeline, scores.mean(), scores.std()))
+
+        search = GridSearchCV(
+            pipeline, grid, cv=cv, scoring="average_precision",
+            n_jobs=jobs, error_score="raise",
+        )
+        search.fit(X_train, y_train)
+        trials = pd.DataFrame(search.cv_results_)
+        trials.sort_values("rank_test_score").to_csv(
+            out / f"grid_{model_name.lower().replace(' ', '_')}.csv", index=False,
+        )
+        best_std = trials.loc[search.best_index_, "std_test_score"]
+        experiments.append((model_name, "Tuned", search.best_estimator_, search.best_score_, best_std))
+    return experiments
+
+
+# ----- Section 7: Compare the models -----
+# Compare all configurations on the held-out test set. Use probabilities for ranking metrics.
+def compare_models(experiments, X_test, y_test, out):
+    comparison = []
+    fig_pr, ax_pr = plt.subplots(figsize=(8, 6), layout="constrained")
+    ax_pr.axhline(y_test.mean(), color="gray", linestyle="--", label="Test churn prevalence")
+    fig_cm, axes_cm = plt.subplots(3, 2, figsize=(9, 10), layout="constrained")
+    for experiment, ax_cm in zip(experiments, axes_cm.flat):
+        model_name, setting, model, cv_mean, cv_std = experiment
+        label = f"{model_name} ({setting})"
+        score = model.predict_proba(X_test)[:, 1]
+        predicted = model.predict(X_test)
+        tn, fp, fn, tp = confusion_matrix(y_test, predicted, labels=[0, 1]).ravel()
+        comparison.append({
+            "model": model_name, "setting": setting,
+            "cv_average_precision_mean": cv_mean, "cv_average_precision_std": cv_std,
+            "test_average_precision": average_precision_score(y_test, score),
+            "test_roc_auc": roc_auc_score(y_test, score),
+            "test_f1": f1_score(y_test, predicted, zero_division=0),
+            "test_recall": recall_score(y_test, predicted, zero_division=0),
+            "test_precision": precision_score(y_test, predicted, zero_division=0),
+            "test_accuracy": accuracy_score(y_test, predicted),
+            "tn": tn, "fp": fp, "fn": fn, "tp": tp,
+            "model_parameters": json.dumps(model.named_steps["model"].get_params(), sort_keys=True),
+        })
+        ConfusionMatrixDisplay.from_predictions(
+            y_test, predicted, labels=[0, 1], display_labels=["Stay", "Churn"],
+            ax=ax_cm, colorbar=False, cmap="Blues",
+        )
+        ax_cm.set_title(label)
+        PrecisionRecallDisplay.from_predictions(
+            y_test, score, name=label, ax=ax_pr,
+            linestyle="--" if setting == "Default" else "-",
+        )
+    ax_pr.set_title("Precision and recall on the holdout set")
+    ax_pr.legend(loc="lower left", fontsize=8)
+    save_plot(fig_pr, out / "test_precision_recall.png")
+    save_plot(fig_cm, out / "test_confusion_matrices.png")
+    comparison = pd.DataFrame(comparison)
+    comparison.to_csv(out / "model_comparison.csv", index=False)
+    return comparison
+
+
+# ----- Section 8: Draw the charts -----
+# Save each plot. Summarize labels, missing values, and feature distributions.
 def save_plot(fig, path):
     fig.savefig(path, dpi=150, bbox_inches="tight")
     plt.close(fig)
@@ -148,125 +274,8 @@ def make_eda(train, out):
     save_plot(fig, out / "eda_category_churn_rates.png")
 
 
-# Encode categories, scale the numbers, and split train and test.
-def build_preprocess(scale_numeric=True):
-    numeric_steps = [("imputer", SimpleImputer(strategy="median"))]
-    if scale_numeric:
-        numeric_steps.append(("scaler", StandardScaler()))
-
-    categorical_steps = [
-        ("imputer", SimpleImputer(strategy="constant", fill_value="(Missing)")),
-        ("encoder", OneHotEncoder(handle_unknown="ignore", sparse_output=False)),
-    ]
-    return ColumnTransformer([
-        ("numeric", Pipeline(numeric_steps), NUMERIC),
-        ("categorical", Pipeline(categorical_steps), CATEGORICAL),
-    ])
-
-
-def split_train_test(data):
-    train, test = train_test_split(
-        data, test_size=TEST_SIZE, random_state=SEED, stratify=data[TARGET],
-    )
-    return train, test
-
-
-def build_pipeline(estimator, scale_numeric):
-    return Pipeline([
-        ("preprocess", build_preprocess(scale_numeric)),
-        ("model", estimator),
-    ])
-
-
-# Train KNN on the prepared customers.
-def fit_knn(X_train, y_train, jobs, out):
-    models = {
-        "KNN": (
-            KNeighborsClassifier(), True,
-            {"model__n_neighbors": [5, 11, 21, 31], "model__weights": ["uniform", "distance"],
-             "model__p": [1, 2]},
-        ),
-        # Train logistic regression on the same prepared customers.
-        "Logistic Regression": (
-            LogisticRegression(max_iter=2000, random_state=SEED), True,
-            {"model__C": [0.01, 0.1, 1.0, 10.0], "model__class_weight": [None, "balanced"]},
-        ),
-        # Train random forest on the same prepared customers.
-        "Random Forest": (
-            RandomForestClassifier(random_state=SEED, n_jobs=1), False,
-            {"model__n_estimators": [100, 200], "model__max_depth": [None, 12],
-             "model__min_samples_leaf": [1, 5]},
-        ),
-    }
-    cv = StratifiedKFold(n_splits=FOLDS, shuffle=True, random_state=SEED)
-    experiments = []
-    for model_name, (estimator, scale, grid) in models.items():
-        print(f"Training {model_name} (default and tuned)", flush=True)
-        pipeline = build_pipeline(estimator, scale)
-        scores = cross_val_score(
-            pipeline, X_train, y_train, cv=cv, scoring="average_precision",
-            n_jobs=jobs, error_score="raise",
-        )
-        pipeline.fit(X_train, y_train)
-        experiments.append((model_name, "Default", pipeline, scores.mean(), scores.std()))
-
-        search = GridSearchCV(
-            pipeline, grid, cv=cv, scoring="average_precision",
-            n_jobs=jobs, error_score="raise",
-        )
-        search.fit(X_train, y_train)
-        trials = pd.DataFrame(search.cv_results_)
-        trials.sort_values("rank_test_score").to_csv(
-            out / f"grid_{model_name.lower().replace(' ', '_')}.csv", index=False,
-        )
-        best_std = trials.loc[search.best_index_, "std_test_score"]
-        experiments.append((model_name, "Tuned", search.best_estimator_, search.best_score_, best_std))
-    return experiments
-
-
-# Compare KNN, logistic regression, and random forest.
-def compare_models(experiments, X_test, y_test, out):
-    comparison = []
-    fig_pr, ax_pr = plt.subplots(figsize=(8, 6), layout="constrained")
-    ax_pr.axhline(y_test.mean(), color="gray", linestyle="--", label="Test churn prevalence")
-    fig_cm, axes_cm = plt.subplots(3, 2, figsize=(9, 10), layout="constrained")
-    for experiment, ax_cm in zip(experiments, axes_cm.flat):
-        model_name, setting, model, cv_mean, cv_std = experiment
-        label = f"{model_name} ({setting})"
-        score = model.predict_proba(X_test)[:, 1]
-        predicted = model.predict(X_test)
-        tn, fp, fn, tp = confusion_matrix(y_test, predicted, labels=[0, 1]).ravel()
-        comparison.append({
-            "model": model_name, "setting": setting,
-            "cv_average_precision_mean": cv_mean, "cv_average_precision_std": cv_std,
-            "test_average_precision": average_precision_score(y_test, score),
-            "test_roc_auc": roc_auc_score(y_test, score),
-            "test_f1": f1_score(y_test, predicted, zero_division=0),
-            "test_recall": recall_score(y_test, predicted, zero_division=0),
-            "test_precision": precision_score(y_test, predicted, zero_division=0),
-            "test_accuracy": accuracy_score(y_test, predicted),
-            "tn": tn, "fp": fp, "fn": fn, "tp": tp,
-            "model_parameters": json.dumps(model.named_steps["model"].get_params(), sort_keys=True),
-        })
-        ConfusionMatrixDisplay.from_predictions(
-            y_test, predicted, labels=[0, 1], display_labels=["Stay", "Churn"],
-            ax=ax_cm, colorbar=False, cmap="Blues",
-        )
-        ax_cm.set_title(label)
-        PrecisionRecallDisplay.from_predictions(
-            y_test, score, name=label, ax=ax_pr,
-            linestyle="--" if setting == "Default" else "-",
-        )
-    ax_pr.set_title("Precision and recall on the holdout set")
-    ax_pr.legend(loc="lower left", fontsize=8)
-    save_plot(fig_pr, out / "test_precision_recall.png")
-    save_plot(fig_cm, out / "test_confusion_matrices.png")
-    comparison = pd.DataFrame(comparison)
-    comparison.to_csv(out / "model_comparison.csv", index=False)
-    return comparison
-
-
-# Check results by senior status, contract, and internet type.
+# ----- Section 9: Check groups (senior, contract, internet) -----
+# Evaluate the selected model across senior citizen, contract, and internet groups.
 def audit_subgroups(model, X_test, y_test, out):
     columns = ["SeniorCitizen", "Contract", "InternetService"]
     audit = X_test[columns].copy()
