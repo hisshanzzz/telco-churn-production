@@ -5,7 +5,8 @@ import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import GridSearchCV, StratifiedKFold, cross_val_score, train_test_split
+from sklearn.neighbors import KNeighborsClassifier
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
@@ -21,6 +22,7 @@ CATEGORICAL = [
 FEATURES = NUMERIC + CATEGORICAL
 SEED = 42
 TEST_SIZE = 0.20
+FOLDS = 5
 _DESKTOP_DATA = Path(r"c:\Users\USER\Desktop\ML coursework\dataset\telco_churn.csv")
 _DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 DEFAULT_DATA = next(
@@ -103,14 +105,57 @@ def split_train_test(data):
     return train, test
 
 
+def build_pipeline(estimator, scale_numeric):
+    return Pipeline([
+        ("preprocess", build_preprocess(scale_numeric)),
+        ("model", estimator),
+    ])
+
+
+# Fit KNN.
+def fit_knn(X_train, y_train, jobs, out):
+    models = {
+        "KNN": (
+            KNeighborsClassifier(), True,
+            {"model__n_neighbors": [5, 11, 21, 31], "model__weights": ["uniform", "distance"],
+             "model__p": [1, 2]},
+        ),
+    }
+    cv = StratifiedKFold(n_splits=FOLDS, shuffle=True, random_state=SEED)
+    experiments = []
+    for model_name, (estimator, scale, grid) in models.items():
+        print(f"Training {model_name} (default and tuned)", flush=True)
+        pipeline = build_pipeline(estimator, scale)
+        scores = cross_val_score(
+            pipeline, X_train, y_train, cv=cv, scoring="average_precision",
+            n_jobs=jobs, error_score="raise",
+        )
+        pipeline.fit(X_train, y_train)
+        experiments.append((model_name, "Default", pipeline, scores.mean(), scores.std()))
+
+        search = GridSearchCV(
+            pipeline, grid, cv=cv, scoring="average_precision",
+            n_jobs=jobs, error_score="raise",
+        )
+        search.fit(X_train, y_train)
+        trials = pd.DataFrame(search.cv_results_)
+        trials.sort_values("rank_test_score").to_csv(
+            out / f"grid_{model_name.lower().replace(' ', '_')}.csv", index=False,
+        )
+        best_std = trials.loc[search.best_index_, "std_test_score"]
+        experiments.append((model_name, "Tuned", search.best_estimator_, search.best_score_, best_std))
+    return experiments
+
+
 if __name__ == "__main__":
     data, audit = load_data(DEFAULT_DATA)
     train, test = split_train_test(data)
-    preprocess = build_preprocess(scale_numeric=True)
-    preprocess.fit(train[FEATURES])
+    out = Path(__file__).resolve().parent.parent / "outputs"
+    out.mkdir(parents=True, exist_ok=True)
+    experiments = fit_knn(train[FEATURES], train[TARGET], jobs=1, out=out)
     print("rows:", audit["rows_after_deduplication"])
-    print("blank TotalCharges:", int(data["TotalCharges"].isna().sum()))
-    print("customerID in features:", ID in FEATURES)
     print("train rows:", len(train))
     print("test rows:", len(test))
     print("using:", DEFAULT_DATA)
+    for model_name, setting, model, mean, std in experiments:
+        print(f"{model_name} {setting}: {mean:.3f}")
