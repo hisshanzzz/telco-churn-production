@@ -5,6 +5,7 @@ import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import GridSearchCV, StratifiedKFold, cross_val_score, train_test_split
 from sklearn.neighbors import KNeighborsClassifier
 from sklearn.pipeline import Pipeline
@@ -40,14 +41,14 @@ DEFAULT_DATA = next(
 
 
 def load_data(path):
-    # Load the CSV.
+    # Load the customer table from the CSV.
     raw = pd.read_csv(path, dtype=str)
     required = [ID, TARGET, *FEATURES]
     missing_columns = sorted(set(required) - set(raw.columns))
     if missing_columns:
         raise ValueError(f"Required columns are missing: {missing_columns}")
 
-    # Clean the dataset.
+    # Clean blanks, duplicates, and the churn labels.
     data = raw[required].apply(lambda column: column.str.strip().replace("", np.nan))
     duplicate_count = int(data.duplicated().sum())
     data = data.drop_duplicates().reset_index(drop=True)
@@ -81,9 +82,8 @@ def load_data(path):
     return data, audit
 
 
-# Prepare the features (encode, scale, split).
+# Encode categories, scale the numbers, and split train and test.
 def build_preprocess(scale_numeric=True):
-    # The three numeric columns are on different scales, so bring them together.
     numeric_steps = [("imputer", SimpleImputer(strategy="median"))]
     if scale_numeric:
         numeric_steps.append(("scaler", StandardScaler()))
@@ -112,13 +112,18 @@ def build_pipeline(estimator, scale_numeric):
     ])
 
 
-# Fit KNN.
+# Train KNN on the prepared customers.
 def fit_knn(X_train, y_train, jobs, out):
     models = {
         "KNN": (
             KNeighborsClassifier(), True,
             {"model__n_neighbors": [5, 11, 21, 31], "model__weights": ["uniform", "distance"],
              "model__p": [1, 2]},
+        ),
+        # Train logistic regression on the same prepared customers.
+        "Logistic Regression": (
+            LogisticRegression(max_iter=2000, random_state=SEED), True,
+            {"model__C": [0.01, 0.1, 1.0, 10.0], "model__class_weight": [None, "balanced"]},
         ),
     }
     cv = StratifiedKFold(n_splits=FOLDS, shuffle=True, random_state=SEED)
