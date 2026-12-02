@@ -266,6 +266,29 @@ def compare_models(experiments, X_test, y_test, out):
     return comparison
 
 
+# Check results by senior status, contract, and internet type.
+def audit_subgroups(model, X_test, y_test, out):
+    columns = ["SeniorCitizen", "Contract", "InternetService"]
+    audit = X_test[columns].copy()
+    audit["actual"] = y_test
+    audit["predicted"] = model.predict(X_test)
+    rows = []
+    for attribute in columns:
+        for group, part in audit.groupby(audit[attribute].fillna("(Missing)")):
+            tn, fp, fn, tp = confusion_matrix(
+                part["actual"], part["predicted"], labels=[0, 1],
+            ).ravel()
+            rows.append({
+                "attribute": attribute, "group": group, "customers": len(part),
+                "actual_churned": tp + fn, "actual_stayed": tn + fp,
+                "predicted_churned": tp + fp,
+                "recall": tp / (tp + fn) if tp + fn else None,
+                "false_positive_rate": fp / (fp + tn) if fp + tn else None,
+                "precision": tp / (tp + fp) if tp + fp else None,
+            })
+    pd.DataFrame(rows).to_csv(out / "subgroup_audit.csv", index=False)
+
+
 if __name__ == "__main__":
     data, audit = load_data(DEFAULT_DATA)
     train, test = split_train_test(data)
@@ -274,9 +297,15 @@ if __name__ == "__main__":
     make_eda(train, out)
     experiments = fit_knn(train[FEATURES], train[TARGET], jobs=1, out=out)
     comparison = compare_models(experiments, test[FEATURES], test[TARGET], out)
+    tuned = [row for row in experiments if row[1] == "Tuned"]
+    selected_name, _, selected_model, _, _ = max(tuned, key=lambda row: row[3])
+    audit_subgroups(selected_model, test[FEATURES], test[TARGET], out)
     print("rows:", audit["rows_after_deduplication"])
     print("train rows:", len(train))
     print("test rows:", len(test))
     print("using:", DEFAULT_DATA)
     columns = ["model", "setting", "cv_average_precision_mean", "test_average_precision", "test_f1"]
     print(comparison[columns].round(3).to_string(index=False))
+    print("subgroup audit for:", selected_name)
+    subgroup = pd.read_csv(out / "subgroup_audit.csv")
+    print(subgroup[["attribute", "group", "customers", "recall"]].round(3).to_string(index=False))
