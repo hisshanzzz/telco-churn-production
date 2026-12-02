@@ -1,11 +1,22 @@
+import json
 from hashlib import sha256
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import RandomForestClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (
+    accuracy_score,
+    average_precision_score,
+    confusion_matrix,
+    f1_score,
+    precision_score,
+    recall_score,
+    roc_auc_score,
+)
 from sklearn.model_selection import GridSearchCV, StratifiedKFold, cross_val_score, train_test_split
 from sklearn.neighbors import KNeighborsClassifier
 from sklearn.pipeline import Pipeline
@@ -125,6 +136,12 @@ def fit_knn(X_train, y_train, jobs, out):
             LogisticRegression(max_iter=2000, random_state=SEED), True,
             {"model__C": [0.01, 0.1, 1.0, 10.0], "model__class_weight": [None, "balanced"]},
         ),
+        # Train random forest on the same prepared customers.
+        "Random Forest": (
+            RandomForestClassifier(random_state=SEED, n_jobs=1), False,
+            {"model__n_estimators": [100, 200], "model__max_depth": [None, 12],
+             "model__min_samples_leaf": [1, 5]},
+        ),
     }
     cv = StratifiedKFold(n_splits=FOLDS, shuffle=True, random_state=SEED)
     experiments = []
@@ -152,15 +169,40 @@ def fit_knn(X_train, y_train, jobs, out):
     return experiments
 
 
+# Compare KNN, logistic regression, and random forest.
+def compare_models(experiments, X_test, y_test, out):
+    comparison = []
+    for model_name, setting, model, cv_mean, cv_std in experiments:
+        score = model.predict_proba(X_test)[:, 1]
+        predicted = model.predict(X_test)
+        tn, fp, fn, tp = confusion_matrix(y_test, predicted, labels=[0, 1]).ravel()
+        comparison.append({
+            "model": model_name, "setting": setting,
+            "cv_average_precision_mean": cv_mean, "cv_average_precision_std": cv_std,
+            "test_average_precision": average_precision_score(y_test, score),
+            "test_roc_auc": roc_auc_score(y_test, score),
+            "test_f1": f1_score(y_test, predicted, zero_division=0),
+            "test_recall": recall_score(y_test, predicted, zero_division=0),
+            "test_precision": precision_score(y_test, predicted, zero_division=0),
+            "test_accuracy": accuracy_score(y_test, predicted),
+            "tn": tn, "fp": fp, "fn": fn, "tp": tp,
+            "model_parameters": json.dumps(model.named_steps["model"].get_params(), sort_keys=True),
+        })
+    comparison = pd.DataFrame(comparison)
+    comparison.to_csv(out / "model_comparison.csv", index=False)
+    return comparison
+
+
 if __name__ == "__main__":
     data, audit = load_data(DEFAULT_DATA)
     train, test = split_train_test(data)
     out = Path(__file__).resolve().parent.parent / "outputs"
     out.mkdir(parents=True, exist_ok=True)
     experiments = fit_knn(train[FEATURES], train[TARGET], jobs=1, out=out)
+    comparison = compare_models(experiments, test[FEATURES], test[TARGET], out)
     print("rows:", audit["rows_after_deduplication"])
     print("train rows:", len(train))
     print("test rows:", len(test))
     print("using:", DEFAULT_DATA)
-    for model_name, setting, model, mean, std in experiments:
-        print(f"{model_name} {setting}: {mean:.3f}")
+    columns = ["model", "setting", "cv_average_precision_mean", "test_average_precision", "test_f1"]
+    print(comparison[columns].round(3).to_string(index=False))
