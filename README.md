@@ -1,7 +1,6 @@
 # Telco Customer Churn
 
 **Student:** Mohamed Jaufer Mohamed Hisshan  
-**Module:** CM2604 Machine Learning  
 **Repository:** https://github.com/hisshanzzz/telco-churn-production
 
 This project predicts whether a telecom customer will leave the company (churn). It uses the IBM Telco Customer Churn dataset, explores the table, then trains and compares three binary classifiers: K-Nearest Neighbours, Logistic Regression, and Random Forest. Models are tuned with stratified cross-validation and compared on held-out test metrics that suit an imbalanced churn label (average precision, F1, recall, ROC-AUC). Charts and a short subgroup audit are written under `outputs/`.
